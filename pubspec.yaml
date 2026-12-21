@@ -1,5 +1,5 @@
 name: rano_erp
-description: Offline-first Flutter SQLite accounting system.
+description: رانو المتكامل ERP - نظام محاسبي وإداري متكامل يعمل دون إنترنت
 publish_to: "none"
 version: 1.0.0+1
 
@@ -11,10 +11,12 @@ dependencies:
     sdk: flutter
   sqflite: ^2.3.3
   path: ^1.9.0
+  path_provider: ^2.1.4
   crypto: ^3.0.3
   pdf: ^3.11.1
   printing: ^5.13.3
   share_plus: ^10.0.2
+  image_picker: ^1.1.2
 
 dev_dependencies:
   flutter_test:
