@@ -1,5 +1,11 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:sqflite/sqflite.dart';
 
 void main() {
@@ -14,204 +20,259 @@ class RanoErpApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
-      title: 'Rano ERP',
+      title: 'رانو المتكامل ERP',
       theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF0F5C6E)),
+        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF0E4D64)),
         useMaterial3: true,
       ),
       home: const Directionality(
         textDirection: TextDirection.rtl,
-        child: HomeShell(),
+        child: AuthGate(),
       ),
     );
   }
 }
 
-class ErpDatabase {
-  ErpDatabase._();
-  static final ErpDatabase instance = ErpDatabase._();
+class AuthCrypto {
+  static String hashPassword(String username, String password) {
+    final raw = '${username.trim().toLowerCase()}::$password';
+    return sha256.convert(utf8.encode(raw)).toString();
+  }
+}
+
+class AppDb {
+  AppDb._();
+  static final AppDb instance = AppDb._();
   Database? _db;
 
   Future<Database> get database async {
     if (_db != null) return _db!;
-    final dbPath = await getDatabasesPath();
-    final path = p.join(dbPath, 'rano_erp.db');
+    final dbDir = await getDatabasesPath();
+    final dbPath = p.join(dbDir, 'rano_onyx_erp.db');
     _db = await openDatabase(
-      path,
+      dbPath,
       version: 1,
+      onConfigure: (db) async {
+        await db.execute('PRAGMA foreign_keys = ON');
+      },
       onCreate: (db, version) async {
+        await db.execute('''
+          CREATE TABLE company_profile (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            name TEXT NOT NULL,
+            phone TEXT NOT NULL DEFAULT '',
+            address TEXT NOT NULL DEFAULT '',
+            tax_no TEXT NOT NULL DEFAULT '',
+            logo_path TEXT NOT NULL DEFAULT '',
+            print_mode TEXT NOT NULL DEFAULT 'A4'
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE branches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL,
+            name TEXT NOT NULL
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE warehouses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL,
+            name TEXT NOT NULL,
+            branch_id INTEGER,
+            FOREIGN KEY (branch_id) REFERENCES branches(id) ON DELETE SET NULL
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE cost_centers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL,
+            name TEXT NOT NULL
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            full_name TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'admin',
+            can_post INTEGER NOT NULL DEFAULT 1,
+            can_close INTEGER NOT NULL DEFAULT 1,
+            can_manage_users INTEGER NOT NULL DEFAULT 1,
+            is_active INTEGER NOT NULL DEFAULT 1
+          )
+        ''');
+
         await db.execute('''
           CREATE TABLE accounts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL UNIQUE,
             name TEXT NOT NULL,
             type TEXT NOT NULL,
-            balance REAL NOT NULL DEFAULT 0
+            parent_id INTEGER,
+            is_locked INTEGER NOT NULL DEFAULT 0,
+            balance REAL NOT NULL DEFAULT 0,
+            FOREIGN KEY (parent_id) REFERENCES accounts(id) ON DELETE RESTRICT
           )
         ''');
+
         await db.execute('''
-          CREATE TABLE entries (
+          CREATE TABLE fiscal_periods (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             title TEXT NOT NULL,
-            party TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            amount REAL NOT NULL,
-            created_at TEXT NOT NULL
+            period_type TEXT NOT NULL,
+            start_date TEXT NOT NULL,
+            end_date TEXT NOT NULL,
+            is_closed INTEGER NOT NULL DEFAULT 0
           )
         ''');
-        await db.insert('accounts', {'name': 'الصندوق الرئيسي', 'type': 'نقدي', 'balance': 0});
-        await db.insert('accounts', {'name': 'المبيعات', 'type': 'إيراد', 'balance': 0});
-        await db.insert('accounts', {'name': 'المشتريات', 'type': 'مصروف', 'balance': 0});
+
+        await db.insert('company_profile', {
+          'id': 1,
+          'name': 'منشأة رانو المتكاملة',
+          'phone': '',
+          'address': '',
+          'tax_no': '',
+          'logo_path': '',
+          'print_mode': 'A4',
+        });
+
+        await db.insert('branches', {'code': 'BR-01', 'name': 'الفرع الرئيسي'});
+        await db.insert('warehouses', {'code': 'WH-01', 'name': 'المخزن الرئيسي', 'branch_id': 1});
+        await db.insert('cost_centers', {'code': 'CC-01', 'name': 'المركز العام'});
+
+        await db.insert('users', {
+          'username': 'admin',
+          'full_name': 'المدير العام',
+          'password_hash': AuthCrypto.hashPassword('admin', '1234'),
+          'role': 'admin',
+          'can_post': 1,
+          'can_close': 1,
+          'can_manage_users': 1,
+          'is_active': 1,
+        });
+
+        final rootAssets = await db.insert('accounts', {'code': '1', 'name': 'الأصول', 'type': 'أصل', 'parent_id': null});
+        final rootLiab = await db.insert('accounts', {'code': '2', 'name': 'الالتزامات', 'type': 'التزام', 'parent_id': null});
+        final rootRev = await db.insert('accounts', {'code': '4', 'name': 'الإيرادات', 'type': 'إيراد', 'parent_id': null});
+        final rootExp = await db.insert('accounts', {'code': '5', 'name': 'المصروفات', 'type': 'مصروف', 'parent_id': null});
+
+        final cashParent = await db.insert('accounts', {'code': '11', 'name': 'النقدية والبنوك', 'type': 'أصل', 'parent_id': rootAssets});
+        await db.insert('accounts', {'code': '1101', 'name': 'الصندوق الرئيسي', 'type': 'نقدي', 'parent_id': cashParent});
+        await db.insert('accounts', {'code': '1102', 'name': 'البنك الرئيسي', 'type': 'بنك', 'parent_id': cashParent});
+        await db.insert('accounts', {'code': '2101', 'name': 'الموردون', 'type': 'التزام', 'parent_id': rootLiab});
+        await db.insert('accounts', {'code': '4101', 'name': 'المبيعات', 'type': 'إيراد', 'parent_id': rootRev});
+        await db.insert('accounts', {'code': '5101', 'name': 'المشتريات', 'type': 'مصروف', 'parent_id': rootExp});
+
+        final now = DateTime.now();
+        await db.insert('fiscal_periods', {
+          'title': 'السنة المالية ${now.year}',
+          'period_type': 'سنوي',
+          'start_date': '${now.year}-01-01',
+          'end_date': '${now.year}-12-31',
+          'is_closed': 0,
+        });
       },
     );
     return _db!;
   }
 
-  Future<List>> getAccounts() async {
+  Future?> login(String username, String password) async {
     final db = await database;
-    return db.query('accounts', orderBy: 'id ASC');
+    final hash = AuthCrypto.hashPassword(username, password);
+    final rows = await db.query(
+      'users',
+      where: 'LOWER(username) = ? AND password_hash = ? AND is_active = 1',
+      whereArgs: [username.trim().toLowerCase(), hash],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : rows.first;
   }
 
-  Future<List>> getEntries() async {
-    final db = await database;
-    return db.query('entries', orderBy: 'id DESC');
-  }
+  Future<List>> getAccounts() async =>
+      (await database).query('accounts', orderBy: 'code ASC');
 
-  Future<void> addEntry({
-    required String title,
-    required String party,
-    required String kind,
-    required double amount,
+  Future<void> addChildAccount({
+    required String name,
+    required String type,
+    required int parentId,
+    double openingBalance = 0,
   }) async {
     final db = await database;
-    await db.transaction((txn) async {
-      await txn.insert('entries', {
-        'title': title,
-        'party': party,
-        'kind': kind,
-        'amount': amount,
-        'created_at': DateTime.now().toIso8601String(),
-      });
-      final delta = kind == 'قبض' ? amount : -amount;
-      await txn.rawUpdate(
-        'UPDATE accounts SET balance = balance + ? WHERE id = 1',
-        [delta],
-      );
+    final parentRows = await db.query('accounts', where: 'id = ?', whereArgs: [parentId], limit: 1);
+    final parentCode = parentRows.isNotEmpty ? parentRows.first['code'].toString() : '9';
+    final siblings = await db.query('accounts', where: 'parent_id = ?', whereArgs: [parentId]);
+    final nextSeq = siblings.length + 1;
+    final newCode = '$parentCode${nextSeq.toString().padLeft(2, '0')}';
+
+    await db.insert('accounts', {
+      'code': newCode,
+      'name': name.trim(),
+      'type': type,
+      'parent_id': parentId,
+      'balance': openingBalance,
     });
   }
-}
 
-class HomeShell extends StatefulWidget {
-  const HomeShell({super.key});
-
-  @override
-  State<HomeShell> createState() => _HomeShellState();
-}
-
-class _HomeShellState extends State<HomeShell> {
-  int _index = 0;
-  List> _accounts = [];
-  List> _entries = [];
-  bool _loading = true;
-  String? _error;
-
-  @override
-  void initState() {
-    super.initState();
-    _reload();
+  Future<void> toggleLockAccount(int id, int locked) async {
+    await (await database).update('accounts', {'is_locked': locked}, where: 'id = ?', whereArgs: [id]);
   }
 
-  Future<void> _reload() async {
+  Future> getCompany() async {
+    final rows = await (await database).query('company_profile', where: 'id = 1', limit: 1);
+    return rows.first;
+  }
+
+  Future<void> saveCompany(Map<String, dynamic> data) async {
+    await (await database).update('company_profile', data, where: 'id = 1');
+  }
+
+  Future<String> exportBackupFile() async {
+    final dbDir = await getDatabasesPath();
+    final srcPath = p.join(dbDir, 'rano_onyx_erp.db');
+    final extDir = await getExternalStorageDirectory() ?? await getApplicationDocumentsDirectory();
+    final backupName = 'rano_backup_${DateTime.now().millisecondsSinceEpoch}.db';
+    final dstPath = p.join(extDir.path, backupName);
+    await File(srcPath).copy(dstPath);
+    return dstPath;
+  }
+}
+
+class AuthGate extends StatefulWidget {
+  const AuthGate({super.key});
+
+  @override
+  State<AuthGate> createState() => _AuthGateState();
+}
+
+class _AuthGateState extends State<AuthGate> {
+  final _userCtrl = TextEditingController(text: 'admin');
+  final _passCtrl = TextEditingController(text: '1234');
+  String? _error;
+  bool _busy = false;
+
+  Future<void> _submit() async {
     setState(() {
-      _loading = true;
+      _busy = true;
       _error = null;
     });
-    try {
-      final accounts = await ErpDatabase.instance.getAccounts();
-      final entries = await ErpDatabase.instance.getEntries();
-      if (!mounted) return;
-      setState(() {
-        _accounts = accounts;
-        _entries = entries;
-        _loading = false;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _error = e.toString();
-        _loading = false;
-      });
+    final user = await AppDb.instance.login(_userCtrl.text, _passCtrl.text);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (user == null) {
+      setState(() => _error = 'اسم المستخدم أو كلمة المرور غير صحيحة');
+      return;
     }
-  }
-
-  Future<void> _showAddEntrySheet() async {
-    final titleCtrl = TextEditingController();
-    final partyCtrl = TextEditingController();
-    final amountCtrl = TextEditingController();
-    String kind = 'قبض';
-
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      builder: (ctx) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: Padding(
-          padding: EdgeInsets.only(
-            left: 16,
-            right: 16,
-            top: 16,
-            bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
-          ),
-          child: StatefulBuilder(
-            builder: (ctx, setSheetState) => Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const Text('إضافة قيد / سند جديد', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 12),
-                DropdownButtonFormField<String>(
-                  value: kind,
-                  items: const [
-                    DropdownMenuItem(value: 'قبض', child: Text('سند قبض (+)')),
-                    DropdownMenuItem(value: 'صرف', child: Text('سند صرف (-)')),
-                  ],
-                  onChanged: (v) => setSheetState(() => kind = v ?? 'قبض'),
-                  decoration: const InputDecoration(labelText: 'النوع', border: OutlineInputBorder()),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: titleCtrl,
-                  decoration: const InputDecoration(labelText: 'البيان / الوصف', border: OutlineInputBorder()),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: partyCtrl,
-                  decoration: const InputDecoration(labelText: 'العميل أو المورد', border: OutlineInputBorder()),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: amountCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  decoration: const InputDecoration(labelText: 'المبلغ', border: OutlineInputBorder()),
-                ),
-                const SizedBox(height: 14),
-                FilledButton(
-                  onPressed: () async {
-                    final amount = double.tryParse(amountCtrl.text.trim()) ?? 0;
-                    if (titleCtrl.text.trim().isEmpty || amount <= 0) return;
-                    await ErpDatabase.instance.addEntry(
-                      title: titleCtrl.text.trim(),
-                      party: partyCtrl.text.trim().isEmpty ? 'عام' : partyCtrl.text.trim(),
-                      kind: kind,
-                      amount: amount,
-                    );
-                    if (ctx.mounted) Navigator.pop(ctx);
-                    await _reload();
-                  },
-                  child: const Text('حفظ في SQLite'),
-                ),
-              ],
-            ),
-          ),
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(
+        builder: (_) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: MainErpShell(currentUser: user),
         ),
       ),
     );
@@ -219,86 +280,292 @@ class _HomeShellState extends State<HomeShell> {
 
   @override
   Widget build(BuildContext context) {
-    final cashBalance = _accounts.isNotEmpty
-        ? ((_accounts.first['balance'] as num?)?.toDouble() ?? 0.0)
-        : 0.0;
+    return Scaffold(
+      body: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Card(
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Icon(Icons.verified_user, size: 46),
+                    const SizedBox(height: 8),
+                    const Text('رانو المتكامل ERP', textAlign: TextAlign.center, style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+                    const Text('تسجيل الدخول (أوفلاين - SQLite)', textAlign: TextAlign.center),
+                    const SizedBox(height: 16),
+                    TextField(controller: _userCtrl, decoration: const InputDecoration(labelText: 'اسم المستخدم', border: OutlineInputBorder())),
+                    const SizedBox(height: 10),
+                    TextField(controller: _passCtrl, obscureText: true, decoration: const InputDecoration(labelText: 'كلمة المرور', border: OutlineInputBorder())),
+                    if (_error != null) ...[
+                      const SizedBox(height: 8),
+                      Text(_error!, style: const TextStyle(color: Colors.red)),
+                    ],
+                    const SizedBox(height: 14),
+                    FilledButton(
+                      onPressed: _busy ? null : _submit,
+                      child: Text(_busy ? 'جاري التحقق...' : 'دخول'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class MainErpShell extends StatefulWidget {
+  final Map<String, dynamic> currentUser;
+  const MainErpShell({super.key, required this.currentUser});
+
+  @override
+  State<MainErpShell> createState() => _MainErpShellState();
+}
+
+class _MainErpShellState extends State<MainErpShell> {
+  List> _accounts = [];
+  Map<String, dynamic>? _company;
+  bool _loading = true;
+  String _section = 'الدليل';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAll();
+  }
+
+  Future<void> _loadAll() async {
+    setState(() => _loading = true);
+    final accs = await AppDb.instance.getAccounts();
+    final comp = await AppDb.instance.getCompany();
+    if (!mounted) return;
+    setState(() {
+      _accounts = accs;
+      _company = comp;
+      _loading = false;
+    });
+  }
+
+  Future<void> _addAccountDialog() async {
+    if (_accounts.isEmpty) return;
+    final nameCtrl = TextEditingController();
+    final balCtrl = TextEditingController(text: '0');
+    int parentId = _accounts.first['id'] as int;
+    String type = 'أصل';
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: StatefulBuilder(
+          builder: (ctx, setS) => AlertDialog(
+            title: const Text('إضافة حساب مرتبط بالأب'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DropdownButtonFormField<int>(
+                    value: parentId,
+                    decoration: const InputDecoration(labelText: 'الحساب الأب'),
+                    items: _accounts
+                        .map((a) => DropdownMenuItem<int>(
+                              value: a['id'] as int,
+                              child: Text('${a['code']} - ${a['name']}'),
+                            ))
+                        .toList(),
+                    onChanged: (v) => setS(() => parentId = v ?? parentId),
+                  ),
+                  TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'اسم الحساب')),
+                  DropdownButtonFormField<String>(
+                    value: type,
+                    decoration: const InputDecoration(labelText: 'نوع الحساب'),
+                    items: const ['أصل', 'التزام', 'نقدي', 'بنك', 'إيراد', 'مصروف']
+                        .map((t) => DropdownMenuItem(value: t, child: Text(t)))
+                        .toList(),
+                    onChanged: (v) => setS(() => type = v ?? type),
+                  ),
+                  TextField(
+                    controller: balCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(labelText: 'الرصيد الافتتاحي'),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('خروج')),
+              FilledButton(
+                onPressed: () async {
+                  if (nameCtrl.text.trim().isEmpty) return;
+                  await AppDb.instance.addChildAccount(
+                    name: nameCtrl.text,
+                    type: type,
+                    parentId: parentId,
+                    openingBalance: double.tryParse(balCtrl.text.trim()) ?? 0,
+                  );
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  await _loadAll();
+                },
+                child: const Text('حفظ'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _editCompanyDialog() async {
+    final comp = _company ?? {};
+    final nameCtrl = TextEditingController(text: comp['name']?.toString() ?? '');
+    final phoneCtrl = TextEditingController(text: comp['phone']?.toString() ?? '');
+    final addrCtrl = TextEditingController(text: comp['address']?.toString() ?? '');
+    final taxCtrl = TextEditingController(text: comp['tax_no']?.toString() ?? '');
+    String logoPath = comp['logo_path']?.toString() ?? '';
+    String printMode = comp['print_mode']?.toString() ?? 'A4';
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: StatefulBuilder(
+          builder: (ctx, setS) => AlertDialog(
+            title: const Text('بيانات المنشأة والشعار'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
+                      if (picked != null) {
+                        setS(() => logoPath = picked.path);
+                      }
+                    },
+                    icon: const Icon(Icons.image),
+                    label: Text(logoPath.isEmpty ? 'اختيار شعار من المعرض' : 'تم اختيار الشعار'),
+                  ),
+                  TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'اسم المنشأة')),
+                  TextField(controller: phoneCtrl, decoration: const InputDecoration(labelText: 'الهاتف')),
+                  TextField(controller: addrCtrl, decoration: const InputDecoration(labelText: 'العنوان')),
+                  TextField(controller: taxCtrl, decoration: const InputDecoration(labelText: 'الرقم الضريبي')),
+                  DropdownButtonFormField<String>(
+                    value: printMode,
+                    decoration: const InputDecoration(labelText: 'نوع الطباعة الافتراضي'),
+                    items: const [
+                      DropdownMenuItem(value: 'A4', child: Text('طباعة عادية A4')),
+                      DropdownMenuItem(value: 'THERMAL_80', child: Text('حراري 80mm')),
+                      DropdownMenuItem(value: 'THERMAL_58', child: Text('حراري 58mm')),
+                    ],
+                    onChanged: (v) => setS(() => printMode = v ?? 'A4'),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('خروج')),
+              FilledButton(
+                onPressed: () async {
+                  await AppDb.instance.saveCompany({
+                    'name': nameCtrl.text.trim(),
+                    'phone': phoneCtrl.text.trim(),
+                    'address': addrCtrl.text.trim(),
+                    'tax_no': taxCtrl.text.trim(),
+                    'logo_path': logoPath,
+                    'print_mode': printMode,
+                  });
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  await _loadAll();
+                },
+                child: const Text('حفظ'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _backupNow() async {
+    final path = await AppDb.instance.exportBackupFile();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تم حفظ النسخة الاحتياطية: $path')));
+    await Share.shareXFiles([XFile(path)], text: 'نسخة احتياطية لنظام رانو المتكامل ERP');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final menuItems = [
+      'الدليل',
+      'بيانات المنشأة',
+      'النسخ الاحتياطي',
+      'الصلاحيات والمستخدمون',
+      'الفروع والمخازن ومراكز التكلفة',
+      'الإقفالات والترحيل',
+    ];
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('رانو المتكامل ERP'),
+        title: Text('${_company?['name'] ?? 'رانو المتكامل ERP'} — $_section'),
         actions: [
-          IconButton(onPressed: _reload, icon: const Icon(Icons.refresh)),
+          PopupMenuButton<String>(
+            tooltip: 'القائمة الرئيسية',
+            icon: const Icon(Icons.menu),
+            onSelected: (value) async {
+              setState(() => _section = value);
+              if (value == 'بيانات المنشأة') await _editCompanyDialog();
+              if (value == 'النسخ الاحتياطي') await _backupNow();
+            },
+            itemBuilder: (_) => menuItems
+                .map((m) => PopupMenuItem<String>(value: m, child: Text(m)))
+                .toList(),
+          ),
+          IconButton(onPressed: _loadAll, icon: const Icon(Icons.refresh)),
         ],
       ),
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: _showAddEntrySheet,
-        icon: const Icon(Icons.add),
-        label: const Text('قيد جديد'),
+        onPressed: _addAccountDialog,
+        icon: const Icon(Icons.account_tree),
+        label: const Text('حساب فرعي'),
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : _error != null
-              ? Center(child: Text('خطأ قاعدة البيانات: $_error'))
-              : _index == 0
-                  ? _buildDashboard(cashBalance)
-                  : _buildEntriesList(),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _index,
-        onDestinationSelected: (i) => setState(() => _index = i),
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.dashboard), label: 'الرئيسية'),
-          NavigationDestination(icon: Icon(Icons.receipt_long), label: 'القيود'),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDashboard(double cashBalance) {
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        Card(
-          child: ListTile(
-            title: const Text('رصيد الصندوق الرئيسي (SQLite)'),
-            subtitle: Text('عدد القيود المسجلة: ${_entries.length}'),
-            trailing: Text(
-              cashBalance.toStringAsFixed(2),
-              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+          : ListView.builder(
+              padding: const EdgeInsets.all(12),
+              itemCount: _accounts.length,
+              itemBuilder: (_, i) {
+                final a = _accounts[i];
+                final locked = (a['is_locked'] as int? ?? 0) == 1;
+                return Card(
+                  child: ListTile(
+                    leading: CircleAvatar(child: Text(a['code'].toString())),
+                    title: Text(a['name'].toString()),
+                    subtitle: Text('النوع: ${a['type']} | الأب: ${a['parent_id'] ?? '-'}'),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(((a['balance'] as num?)?.toDouble() ?? 0).toStringAsFixed(2)),
+                        IconButton(
+                          tooltip: locked ? 'فك التوقيف' : 'توقيف الحساب',
+                          icon: Icon(locked ? Icons.lock : Icons.lock_open),
+                          onPressed: () async {
+                            await AppDb.instance.toggleLockAccount(a['id'] as int, locked ? 0 : 1);
+                            await _loadAll();
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
             ),
-          ),
-        ),
-        const SizedBox(height: 12),
-        const Text('الحسابات', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-        ..._accounts.map(
-          (acc) => Card(
-            child: ListTile(
-              title: Text(acc['name'].toString()),
-              subtitle: Text(acc['type'].toString()),
-              trailing: Text(((acc['balance'] as num?)?.toDouble() ?? 0).toStringAsFixed(2)),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildEntriesList() {
-    if (_entries.isEmpty) {
-      return const Center(child: Text('لا توجد قيود بعد. اضغط "قيد جديد" للبدء.'));
-    }
-    return ListView.builder(
-      padding: const EdgeInsets.all(12),
-      itemCount: _entries.length,
-      itemBuilder: (context, i) {
-        final e = _entries[i];
-        return Card(
-          child: ListTile(
-            title: Text('${e['kind']} - ${e['title']}'),
-            subtitle: Text('الطرف: ${e['party']}'),
-            trailing: Text(((e['amount'] as num?)?.toDouble() ?? 0).toStringAsFixed(2)),
-          ),
-        );
-      },
     );
   }
 }
